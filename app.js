@@ -537,6 +537,7 @@
       .then(async () => {
         account = await Drive.about();
         renderAccount();
+        watchSession();
         await refreshVaults();
         if (current === "vaults" || current === "unlock" || current === "create") showView("vaults");
         if (S) sync();
@@ -548,15 +549,49 @@
     $("acctMenu").hidden = true;
     if (S && hasUnsyncedChanges() && !confirm("Hay cambios en la bóveda abierta que todavía no se subieron a Drive. Si cerrás sesión ahora se pierden. ¿Cerrar sesión igual?")) return;
     lockVault(null, true);
-    Drive.forget();
+    Drive.forget(); clearTimeout(sessionTimer);
     account = null; vaultIndex = null; trashIndex = [];
     renderAccount(); renderNavVaults();
     showView("vaults");
     toast("Sesión cerrada. No quedó nada de tus bóvedas en este dispositivo.");
   }
   function onAuthLost(e) {
-    // El token venció (dura ~1 hora): se mantiene la cuenta visible pero hay que reconectar.
+    // El token venció (dura ~1 hora). Con una bóveda abierta se pide reconectar; sin bóveda abierta se cierra la sesión.
     setSync("auth", e.message);
+    checkSession();
+  }
+
+  // ---------- vencimiento de la sesión de Google ----------
+  // El permiso de Google dura ~1 hora y no se puede renovar sin abrir la ventana de Google
+  // (el navegador la bloquea si no viene de un clic). Por eso se vigila el vencimiento:
+  // - sin bóveda abierta: se cierra la sesión sola y se avisa en la pantalla de inicio de sesión;
+  // - con una bóveda abierta: se avisa en la bóveda (“Reconectar”) y, cuando la bóveda se cierra, se cierra la sesión.
+  // Se revisa con un temporizador, cada 10 s y al volver a la app (los temporizadores se frenan en segundo plano).
+  let sessionTimer = null;
+  function watchSession() {
+    clearTimeout(sessionTimer);
+    if (!account || !Drive.exp) return;
+    sessionTimer = setTimeout(checkSession, Math.max(0, Drive.exp - 60000 - now()) + 1000);
+  }
+  function checkSession() {
+    if (!account || loginBusy || Drive.hasToken()) return;
+    if (S) {
+      if (syncState !== "auth" && syncState !== "syncing") setSync("auth", "La sesión de Google venció. Volvé a iniciar sesión para guardar.");
+      return;
+    }
+    expireSession();
+  }
+  function expireSession() {
+    clearTimeout(sessionTimer);
+    Drive.token = null; Drive.exp = 0; // nextPrompt queda igual: al volver a entrar sigue con la misma cuenta
+    account = null; vaultIndex = null; trashIndex = [];
+    $("acctMenu").hidden = true;
+    document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+    renderAccount(); renderNavVaults();
+    const elsewhere = current === "gen" || current === "text" || current === "settings";
+    if (!elsewhere) showView("vaults");
+    showMsg("loginMsg", "warn", "Tu sesión de Google venció (dura alrededor de una hora). Iniciá sesión de nuevo para ver tus bóvedas.");
+    if (elsewhere) toast("La sesión de Google venció. Para usar tus bóvedas, volvé a iniciar sesión.", 5000);
   }
 
   async function refreshVaults() {
@@ -569,7 +604,7 @@
         .map((f) => ({ fileId: f.id, vaultId: f.appProperties.vaultId, name: f.appProperties.vaultName || f.name, modifiedTime: f.modifiedTime }));
       hideMsg("vaultsMsg");
     } catch (e) {
-      if (e instanceof DriveAuthError) onAuthLost(e);
+      if (e instanceof DriveAuthError) { onAuthLost(e); if (!account) return; }
       showMsg("vaultsMsg", "err", errText(e));
     }
     renderVaultList(); renderNavVaults();
@@ -832,6 +867,7 @@
       if (hasUnsyncedChanges() && !confirm("La bóveda “" + S.name + "” tiene cambios que todavía no se subieron a Drive. Si la cerrás ahora se pierden. ¿Cerrarla igual?")) return;
       lockVault(null, true);
     }
+    if (account && !Drive.hasToken()) { checkSession(); return; } // la sesión venció: no tiene sentido pedir la clave
     selected = { vaultId: v.vaultId, fileId: v.fileId, name: v.name };
     $("unlockTitle").textContent = "Abrir “" + v.name + "”";
     $("unlockPw").value = ""; hideMsg("unlockMsg");
@@ -940,11 +976,13 @@
       if (hasUnsyncedChanges() && navigator.onLine && Drive.hasToken()) { sync(); return; } // primero intenta guardar
       lockVault("La bóveda se cerró sola por inactividad.");
     }
+    checkSession();
   }
   setInterval(checkIdle, 10000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) { checkIdle(); if (S && Drive.hasToken() && syncState !== "syncing") sync(); }
   });
+  window.addEventListener("focus", checkSession);
   window.addEventListener("online", () => { if (S) sync(); if (current === "vaults") showView("vaults"); });
   window.addEventListener("offline", () => { if (S && S.dirty) setSync("offline"); if (current === "vaults") showView("vaults"); });
   window.addEventListener("beforeunload", (e) => { if (hasUnsyncedChanges()) { e.preventDefault(); e.returnValue = ""; } });
